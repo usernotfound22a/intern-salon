@@ -1,0 +1,15 @@
+*.exe
+*.test
+*.out
+coverage.out
+vendor/
+bin/
+.env
+.DS_Store
+*.tmp
+*.swp
+.cursor/
+.specify/
+Thumbs.db
+.vscode/
+.idea/

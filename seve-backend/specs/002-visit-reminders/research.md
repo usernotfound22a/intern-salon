@@ -1,0 +1,37 @@
+# Research: Visit Reminders
+
+## Reminders stay in scheduling
+
+- **Decision**: The reminder rules live in `internal/scheduling`. `cmd/seve` starts one reminder runner beside the existing mail poller. No new feature package is added.
+- **Rationale**: A reminder is a rule about a booked visit. Scheduling already owns the visit, the agreement to its start, and the mail written when a visit is booked, moved, or cancelled. A separate package would only read that visit and hand it to mail.
+- **Alternatives considered**: A new `internal/reminder` package was rejected because the constitution forbids a package that only forwards a call, and feature roots must not import each other. Putting the due-time rule in `internal/notification` was rejected because that package must not import a feature root and must not learn visit status.
+
+## Compose and send while the visit row is locked
+
+- **Decision**: `DispatchReminders` selects up to 200 booked visits that have a reminder window open. For each visit it calls one repository method. That method locks the appointment row, reloads the current location name, professional name, client email, and closed flag, and calls back into scheduling. The callback composes the email from the locked record and the injected clock, then hands it to the existing SMTP sender through an interface declared in `internal/scheduling`. On success the same transaction inserts `outbound_mail` with `sent_at` already set and inserts one `visit_reminder` row with outcome `sent`. On a skipped client it inserts `visit_reminder` with outcome `skipped` and no mail. On SMTP failure the transaction rolls back and the next tick tries again. `cmd/seve` adapts `notification.Sender` to the scheduling interface. Scheduling does not import `internal/notification`.
+- **Rationale**: The wording depends on how late the send is, and the address and names must be the ones current at send time. The poller only knows `to_address`, `subject`, and `body`, so it cannot rebuild a reminder. Locking the appointment until SMTP accepts the message means a cancel or a move that commits first leaves the visit ineligible, and a send that commits first is already delivered. The booking, move, cancellation, and password-reset messages stay queued with `sent_at` empty and are still sent by the poller. Those user actions must not wait on SMTP. The reminder runner is a background loop, and it locks only the one visit it is sending.
+- **Alternatives considered**: Inserting a pending `outbound_mail` row at the due time and letting the poller send it was rejected. The body would be fixed before the real send, so a delayed poller could say "one day away" after that lead time had passed. A cancel between the insert and the poll could also deliver a reminder for a visit that was no longer booked. Adding `voided_at` and teaching the poller to lock mail rows during SMTP was rejected for the same wording problem: the poller would still be sending a body composed earlier, or it would have to call back into scheduling. Sending from the HTTP handler was rejected because the client does not call a reminder route.
+
+## Legacy visits have no agreement time
+
+- **Decision**: `appointments.start_agreed_at` is nullable. Rows already stored when the column is added stay `NULL`. Every new booking writes the clock time. A move writes the clock time only when the absolute start instant changes. A change of professional or location that keeps the same start instant leaves the column unchanged. A `NULL` value means the visit was already booked when reminders began, so each reminder whose window is still open is eligible. A non-null value is eligible for a reminder only when it is at or before that reminder's due time.
+- **Rationale**: The spec treats visits already on the schedule as agreed in time, and treats a start chosen after a reminder's due time as ineligible for that reminder. The database has no older "booked at" column. `NULL` is that legacy mark, and new writes never use `NULL`.
+- **Alternatives considered**: Backfilling `start_agreed_at` with `starts_at` minus 24 hours was rejected because it would invent an agreement time and could suppress or create the wrong reminder. Treating every visit as newly agreed at migration time was rejected because a visit already inside its day-before window would lose that reminder.
+
+## One stored decision per visit, start, and kind
+
+- **Decision**: `visit_reminder` has a unique key on `(appointment_id, starts_at, kind)`. `kind` is `day_before` or `hour_before`. The row is inserted only when the send succeeds or when the client cannot receive mail. A failed SMTP attempt leaves no row. A second dispatch for the same key inserts nothing and does not call SMTP again. The appointment row itself is not updated by a reminder.
+- **Rationale**: The client must receive each reminder once for a start, and a failed attempt must remain eligible until the window closes. The unique key is the backstop if two ticks overlap. Keeping the row after a successful send means a later return to that same start does not send it again.
+- **Alternatives considered**: Storing only the mail row and guessing from its subject was rejected because a skipped closed account has no mail, and a move can reuse words that look alike. Deleting the reminder row when the visit moves was rejected because a sent reminder for that start must stay sent if the client returns to it.
+
+## No public API change
+
+- **Decision**: This feature adds no HTTP route, status code, or JSON field. `start_agreed_at` is not returned by the appointment API. The client-visible contract is the reminder email in [contracts/reminders.md](contracts/reminders.md). The booking OpenAPI document stays as it is.
+- **Rationale**: Nothing a client calls changes. Adding the agreement time to JSON would be a public field the spec does not ask for. The email is the behavior the client actually receives.
+- **Alternatives considered**: A `POST /v1/reminders/dispatch` route for operators was rejected. The runner uses the injected clock, and tests call `DispatchReminders` directly. A public route would need auth, a contract, and a new way to trigger mail.
+
+## Clock, windows, and batch size
+
+- **Decision**: Due times are `starts_at - 24h` and `starts_at - 1h`, using elapsed time. The day-before window is half-open: due at `starts_at - 24h`, expired at `starts_at - 1h`. The hour-before window is half-open: due at `starts_at - 1h`, expired at `starts_at`. On-time wording is used when the send clock is at or before due plus 15 minutes. The runner ticks every second, processes at most 200 candidates per call, orders them by `starts_at`, and does not start another call until the current one returns. Tests call `DispatchReminders` with the scheduling clock and do not wait on the ticker.
+- **Rationale**: Elapsed durations stay correct when a location's clocks change. The half-open bounds match the spec at exactly 24 hours, exactly 60 minutes, and the start instant. Two hundred visits is the volume the success criteria require inside 15 minutes. One in-flight dispatch avoids two sends racing past the unique key.
+- **Alternatives considered**: A calendar-day morning reminder was rejected because the spec defines a day before as 24 elapsed hours. A configurable lead time was rejected because this release fixes both leads. A new environment variable for the tick was rejected because feature packages must not read the environment and this value is not operator configuration.

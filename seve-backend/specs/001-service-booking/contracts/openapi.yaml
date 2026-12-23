@@ -1,0 +1,2075 @@
+openapi: 3.0.3
+info:
+  title: Seve Service Booking API
+  version: 1.0.0
+  description: |
+    JSON API for a separate frontend. Version prefix is `/v1`. Health is
+    unversioned. Protected routes require `Authorization: Bearer <token>`.
+    Error bodies are always `{ "code", "message" }`. Times in booking
+    responses use RFC 3339 in the location's time zone.
+
+    The API process serves this document at `/openapi.yaml` and Swagger UI
+    at `/docs`. Create an account, copy `token`, then Authorize. Sample
+    bodies are filled in. Replace ids with values returned by earlier calls.
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: health
+  - name: identity
+  - name: catalog
+  - name: discovery
+  - name: scheduling
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: Process is running
+      operationId: getHealth
+      responses:
+        "200":
+          description: Process is up. This does not check the database or SMTP.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+  /v1/accounts:
+    post:
+      tags: [identity]
+      summary: Create an account and a session
+      operationId: createAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAccountRequest"
+      responses:
+        "201":
+          description: Account created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          description: The email is already registered to an open account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: email_taken
+                message: An account with that email already exists.
+  /v1/sessions:
+    post:
+      tags: [identity]
+      summary: Sign in
+      operationId: createSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+            example:
+              email: ada@example.com
+              password: correct horse
+      responses:
+        "201":
+          description: Session created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionResponse"
+        "401":
+          description: Email or password does not match an open account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: invalid_credentials
+                message: Email or password is incorrect.
+  /v1/session:
+    get:
+      tags: [identity]
+      summary: Current account
+      operationId: getSession
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The signed-in account.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account]
+                properties:
+                  account:
+                    $ref: "#/components/schemas/Account"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+    delete:
+      tags: [identity]
+      summary: Sign out the current session
+      operationId: deleteSession
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Session deleted.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+  /v1/account:
+    patch:
+      tags: [identity]
+      summary: Update the current account
+      operationId: updateAccount
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                phone:
+                  type: string
+                  nullable: true
+                  description: Null clears the phone number.
+            example:
+              name: Ada Owner
+              phone: "+9771000000"
+      responses:
+        "200":
+          description: Updated account.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account]
+                properties:
+                  account:
+                    $ref: "#/components/schemas/Account"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+    delete:
+      tags: [identity]
+      summary: Close the current account
+      operationId: closeAccount
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Account closed and sessions deleted.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+  /v1/password-resets:
+    post:
+      tags: [identity]
+      summary: Request a password reset email
+      operationId: requestPasswordReset
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+            example:
+              email: ada@example.com
+      responses:
+        "202":
+          description: Accepted. The response is the same when the email is unknown.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+  /v1/password-resets/confirm:
+    post:
+      tags: [identity]
+      summary: Set a new password with a reset token
+      operationId: confirmPasswordReset
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token:
+                  type: string
+                password:
+                  $ref: "#/components/schemas/Password"
+            example:
+              token: paste-the-token-from-the-reset-email
+              password: new correct horse
+      responses:
+        "204":
+          description: Password replaced. Older sessions for that account are deleted.
+        "400":
+          description: Token is missing, expired, already used, or the password is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: reset_invalid
+                message: That reset link is no longer valid.
+  /v1/business:
+    post:
+      tags: [catalog]
+      summary: Create the caller's one business and its first location
+      operationId: createBusiness
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBusinessRequest"
+      responses:
+        "201":
+          description: Business and first location saved. The location is not bookable until it has a service and a professional.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessPayload"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "409":
+          description: This account already owns a business.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: business_exists
+                message: This account already has a business.
+    get:
+      tags: [catalog]
+      summary: Get the caller's business
+      operationId: getBusiness
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The owner's business, including locations.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessPayload"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [catalog]
+      summary: Update business profile, pause flag, or notice windows
+      operationId: updateBusiness
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                description:
+                  type: string
+                contact_email:
+                  type: string
+                  format: email
+                accepting:
+                  type: boolean
+                  description: False withholds every location from new bookings and does not change location state.
+                cancellation_notice_minutes:
+                  type: integer
+                  minimum: 0
+                  maximum: 43200
+                minimum_notice_minutes:
+                  type: integer
+                  minimum: 0
+                  maximum: 10080
+                currency:
+                  type: string
+                  description: Present only to be rejected. Currency cannot change.
+      responses:
+        "200":
+          description: Updated business.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusinessPayload"
+        "400":
+          description: Invalid fields, or currency was sent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: currency_fixed
+                message: Currency cannot be changed.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/locations:
+    get:
+      tags: [catalog]
+      summary: List locations for the caller's business
+      operationId: listLocations
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: All locations, including paused and retired.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [locations]
+                properties:
+                  locations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Location"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [catalog]
+      summary: Add a location
+      operationId: createLocation
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LocationInput"
+      responses:
+        "201":
+          description: Location created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [location]
+                properties:
+                  location:
+                    $ref: "#/components/schemas/Location"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/locations/{locationID}:
+    parameters:
+      - $ref: "#/components/parameters/LocationID"
+    get:
+      tags: [catalog]
+      summary: Get one location owned by the caller
+      operationId: getLocation
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Location, including hours and state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [location]
+                properties:
+                  location:
+                    $ref: "#/components/schemas/Location"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [catalog]
+      summary: Update a location, its hours, or its state
+      operationId: updateLocation
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/LocationInput"
+                - type: object
+                  properties:
+                    state:
+                      type: string
+                      enum: [active, paused, retired]
+      responses:
+        "200":
+          description: Updated location. Retired locations stay readable to the owner.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [location]
+                properties:
+                  location:
+                    $ref: "#/components/schemas/Location"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/services:
+    get:
+      tags: [catalog]
+      summary: List the business menu
+      operationId: listServices
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Active and withdrawn services.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [services]
+                properties:
+                  services:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Service"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [catalog]
+      summary: Add a service
+      operationId: createService
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ServiceInput"
+      responses:
+        "201":
+          description: Service created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service]
+                properties:
+                  service:
+                    $ref: "#/components/schemas/Service"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/services/{serviceID}:
+    parameters:
+      - $ref: "#/components/parameters/ServiceID"
+    get:
+      tags: [catalog]
+      summary: Get one service
+      operationId: getService
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Service.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service]
+                properties:
+                  service:
+                    $ref: "#/components/schemas/Service"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [catalog]
+      summary: Edit or withdraw a service
+      operationId: updateService
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/ServiceInput"
+                - type: object
+                  properties:
+                    state:
+                      type: string
+                      enum: [active, withdrawn]
+      responses:
+        "200":
+          description: Updated service. Existing appointments keep their copied price and duration.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service]
+                properties:
+                  service:
+                    $ref: "#/components/schemas/Service"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/professionals:
+    get:
+      tags: [catalog]
+      summary: List professionals
+      operationId: listProfessionals
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Professionals, including inactive ones.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [professionals]
+                properties:
+                  professionals:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Professional"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [catalog]
+      summary: Add a professional and location assignments
+      operationId: createProfessional
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProfessionalInput"
+      responses:
+        "201":
+          description: Professional created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [professional]
+                properties:
+                  professional:
+                    $ref: "#/components/schemas/Professional"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/professionals/{professionalID}:
+    parameters:
+      - $ref: "#/components/parameters/ProfessionalID"
+    get:
+      tags: [catalog]
+      summary: Get one professional
+      operationId: getProfessional
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Professional.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [professional]
+                properties:
+                  professional:
+                    $ref: "#/components/schemas/Professional"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [catalog]
+      summary: Update services, assignments, hours, email, or active state
+      operationId: updateProfessional
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/ProfessionalInput"
+                - type: object
+                  properties:
+                    state:
+                      type: string
+                      enum: [active, inactive]
+      responses:
+        "200":
+          description: Updated professional. Future visits remain when a person is deactivated or removed from a location.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [professional]
+                properties:
+                  professional:
+                    $ref: "#/components/schemas/Professional"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/search:
+    get:
+      tags: [discovery]
+      summary: Search bookable locations
+      operationId: searchLocations
+      parameters:
+        - in: query
+          name: q
+          schema:
+            type: string
+          description: Words matched against business name and service name.
+          example: haircut
+        - in: query
+          name: city
+          schema:
+            type: string
+          description: Words matched against the location city.
+          example: Kathmandu
+      responses:
+        "200":
+          description: Bookable locations only. Two locations of one business are separate results.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [locations]
+                properties:
+                  locations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SearchHit"
+        "400":
+          description: Both q and city are empty.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /v1/locations/{locationID}/profile:
+    parameters:
+      - $ref: "#/components/parameters/LocationID"
+    get:
+      tags: [discovery]
+      summary: Public profile for a bookable location
+      operationId: getLocationProfile
+      responses:
+        "200":
+          description: Description, address, hours, services offered at this location, and assigned professionals. No client data.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicProfile"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/locations/{locationID}/availability:
+    parameters:
+      - $ref: "#/components/parameters/LocationID"
+      - in: query
+        name: service_id
+        schema:
+          type: string
+          format: uuid
+        description: Selects this one service. When present, service_ids is not read.
+        example: 00000000-0000-4000-8000-000000000002
+      - in: query
+        name: service_ids
+        schema:
+          type: array
+          items:
+            type: string
+            format: uuid
+        style: form
+        explode: true
+        description: Ordered services when service_id is omitted. Repeated parameters preserve order.
+      - in: query
+        name: date
+        required: true
+        schema:
+          type: string
+          format: date
+        description: Civil date in the location's time zone.
+        example: "2026-11-23"
+      - in: query
+        name: professional_id
+        schema:
+          type: string
+          format: uuid
+        description: Omit to see every professional assigned to this location who performs the service.
+    get:
+      tags: [scheduling]
+      summary: Open start times for one service or an ordered sequence on one date
+      operationId: getAvailability
+      responses:
+        "200":
+          description: Open slots. Empty when the day has no fit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Availability"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The location is not accepting new bookings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: not_bookable
+                message: This location is not accepting bookings.
+  /v1/waits:
+    post:
+      tags: [scheduling]
+      summary: Ask to be notified when a taken time opens
+      operationId: createWait
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [location_id, start]
+              description: Send service_id or service_ids. When service_id is present it selects that one service and service_ids is not read. There is no client_id. The signed-in account is the only person who can wait.
+              properties:
+                location_id:
+                  type: string
+                  format: uuid
+                service_id:
+                  type: string
+                  format: uuid
+                  description: Waits for this one service. When present, service_ids is not read.
+                service_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  items:
+                    type: string
+                    format: uuid
+                  description: Ordered services used only when service_id is absent. The same service may repeat.
+                professional_id:
+                  type: string
+                  format: uuid
+                  description: Omit to wait for any professional who performs every selected service.
+                start:
+                  type: string
+                  format: date-time
+                  description: Offered start, in the location's time zone.
+            example:
+              location_id: 00000000-0000-4000-8000-000000000001
+              service_id: 00000000-0000-4000-8000-000000000002
+              professional_id: 00000000-0000-4000-8000-000000000003
+              start: "2026-11-23T10:00:00+05:45"
+      responses:
+        "201":
+          description: A new wait. The time is not reserved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WaitPayload"
+        "200":
+          description: The same active wait already exists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WaitPayload"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The time is open, already on the caller's visit, the client has 10 waits, or the start cannot be booked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                open:
+                  value:
+                    code: time_open
+                    message: That time is open. Confirm it to keep it.
+                own:
+                  value:
+                    code: already_booked
+                    message: That time is on a visit you already have.
+                limit:
+                  value:
+                    code: wait_limit
+                    message: You already have 10 waits.
+                unavailable:
+                  value:
+                    code: professional_unavailable
+                    message: That professional is not available then.
+                not_bookable:
+                  value:
+                    code: not_bookable
+                    message: This location is not accepting bookings.
+    get:
+      tags: [scheduling]
+      summary: List the caller's active waits
+      operationId: listWaits
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Active waits in start order. Starts inside the minimum notice are expired and omitted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [waits]
+                properties:
+                  waits:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Wait"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+  /v1/waits/{waitID}:
+    delete:
+      tags: [scheduling]
+      summary: Withdraw one wait
+      operationId: deleteWait
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: waitID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: The wait was withdrawn.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/appointments:
+    post:
+      tags: [scheduling]
+      summary: Confirm a visit
+      operationId: createAppointment
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [location_id, start]
+              description: Send service_id or service_ids. When service_id is present it selects that one service and service_ids is not read.
+              properties:
+                location_id:
+                  type: string
+                  format: uuid
+                service_id:
+                  type: string
+                  format: uuid
+                  description: Books this one service. When present, service_ids is not read.
+                service_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  items:
+                    type: string
+                    format: uuid
+                  description: Ordered services used only when service_id is absent. The same service may repeat.
+                professional_id:
+                  type: string
+                  format: uuid
+                  description: Omit to assign the eligible professional with the lowest id who can perform the service at that start.
+                client_id:
+                  type: string
+                  format: uuid
+                  description: Owner only. Books for an existing client of this business. Omit to book for the signed-in customer.
+                start:
+                  type: string
+                  format: date-time
+                  description: Offered start, in the location's time zone.
+            example:
+              location_id: 00000000-0000-4000-8000-000000000001
+              service_id: 00000000-0000-4000-8000-000000000002
+              professional_id: 00000000-0000-4000-8000-000000000003
+              client_id: 00000000-0000-4000-8000-000000000004
+              start: "2026-11-23T10:00:00+05:45"
+      responses:
+        "201":
+          description: One appointment saved. The same response is what the client and the business will read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppointmentPayload"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The time was taken, the location is not bookable, or the professional cannot perform the visit then.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                taken:
+                  value:
+                    code: time_taken
+                    message: That time was just taken. Choose another, or ask to be notified if it frees up.
+                unavailable:
+                  value:
+                    code: professional_unavailable
+                    message: That professional is not available then.
+    get:
+      tags: [scheduling]
+      summary: List the caller's own appointments
+      operationId: listMyAppointments
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: scope
+          schema:
+            type: string
+            enum: [upcoming, past]
+            default: upcoming
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Only appointments where the caller is the client.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [appointments]
+                properties:
+                  appointments:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Appointment"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+  /v1/appointments/{appointmentID}:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentID"
+    get:
+      tags: [scheduling]
+      summary: Get one appointment the caller may see
+      operationId: getAppointment
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Visible to the client, the business owner, and the assigned professional.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppointmentPayload"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/appointments/{appointmentID}/reschedule:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentID"
+    post:
+      tags: [scheduling]
+      summary: Move a booked visit
+      operationId: rescheduleAppointment
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [start]
+              properties:
+                start:
+                  type: string
+                  format: date-time
+                professional_id:
+                  type: string
+                  format: uuid
+                  description: Owner only. The professional must be assigned to the destination location and perform the service.
+                location_id:
+                  type: string
+                  format: uuid
+                  description: Owner only. The client cannot change location.
+            example:
+              start: "2026-11-23T11:00:00+05:45"
+      responses:
+        "200":
+          description: Visit moved. The previous time is free.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppointmentPayload"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Notice has passed for a client, the status is final, the time is taken, or the destination is not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                notice:
+                  value:
+                    code: notice_passed
+                    message: The business has to make this change.
+                final:
+                  value:
+                    code: status_final
+                    message: This visit can no longer be changed.
+                location:
+                  value:
+                    code: location_mismatch
+                    message: A client cannot move a visit to another location.
+  /v1/appointments/{appointmentID}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentID"
+    post:
+      tags: [scheduling]
+      summary: Cancel a booked visit
+      operationId: cancelAppointment
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Cancelled on time, late, or by the business. The time is free.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppointmentPayload"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The visit is not booked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: status_final
+                message: This visit can no longer be changed.
+  /v1/appointments/{appointmentID}/complete:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentID"
+    post:
+      tags: [scheduling]
+      summary: Mark a started visit completed
+      operationId: completeAppointment
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Marked completed by the owner or the assigned professional.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppointmentPayload"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The start time has not passed, or the visit is not booked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: not_started
+                message: This visit has not started yet.
+  /v1/appointments/{appointmentID}/no-show:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentID"
+    post:
+      tags: [scheduling]
+      summary: Mark a started visit as a no-show
+      operationId: noShowAppointment
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Marked as a no-show by the owner or the assigned professional.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppointmentPayload"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The start time has not passed, or the visit is not booked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: not_started
+                message: This visit has not started yet.
+  /v1/schedule:
+    get:
+      tags: [scheduling]
+      summary: Day schedule for the owner or the signed-in professional
+      operationId: getSchedule
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: date
+          required: true
+          schema:
+            type: string
+            format: date
+          example: "2026-11-23"
+        - in: query
+          name: location_id
+          schema:
+            type: string
+            format: uuid
+          description: Owner may omit this to see every location. A professional still sees only their own visits.
+        - in: query
+          name: professional_id
+          schema:
+            type: string
+            format: uuid
+          description: Owner may filter the schedule to one staff member. A professional still sees only their own visits.
+      responses:
+        "200":
+          description: Visits on that civil date.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [date, visits]
+                properties:
+                  date:
+                    type: string
+                    format: date
+                  visits:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Appointment"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/clients:
+    get:
+      tags: [scheduling]
+      summary: Clients who have booked with the caller's business
+      operationId: listClients
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: q
+          schema:
+            type: string
+          description: Optional match on name or email.
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Clients of this business only.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [clients]
+                properties:
+                  clients:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ClientRecord"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/clients/{accountID}:
+    parameters:
+      - name: accountID
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [scheduling]
+      summary: One client's visits at this business
+      operationId: getClient
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Contact details and appointments at this business. Closed accounts omit contact details.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [client, appointments]
+                properties:
+                  client:
+                    $ref: "#/components/schemas/ClientRecord"
+                  appointments:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Appointment"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/time-blocks:
+    get:
+      tags: [scheduling]
+      summary: List time blocks
+      operationId: listTimeBlocks
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: from
+          required: true
+          schema:
+            type: string
+            format: date-time
+          example: "2026-11-23T00:00:00+05:45"
+        - in: query
+          name: to
+          required: true
+          schema:
+            type: string
+            format: date-time
+          example: "2026-11-24T00:00:00+05:45"
+        - in: query
+          name: location_id
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Blocks in the window. A professional sees only their own professional blocks.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [time_blocks]
+                properties:
+                  time_blocks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TimeBlock"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      tags: [scheduling]
+      summary: Block a professional or close one location
+      operationId: createTimeBlock
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TimeBlockInput"
+      responses:
+        "201":
+          description: Block saved. Existing appointments remain.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [time_block]
+                properties:
+                  time_block:
+                    $ref: "#/components/schemas/TimeBlock"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/time-blocks/{timeBlockID}:
+    parameters:
+      - name: timeBlockID
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      tags: [scheduling]
+      summary: Remove a time block
+      operationId: deleteTimeBlock
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Block removed.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Token from `POST /v1/accounts` or `POST /v1/sessions`.
+        Paste the token only. The Bearer prefix is added for you.
+  parameters:
+    LocationID:
+      name: locationID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ServiceID:
+      name: serviceID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ProfessionalID:
+      name: professionalID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    AppointmentID:
+      name: appointmentID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+  responses:
+    BadRequest:
+      description: The JSON is invalid or a field fails a format rule.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: invalid_body
+            message: Check the highlighted fields and try again.
+    Unauthenticated:
+      description: The bearer token is missing, unknown, or expired.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: unauthenticated
+            message: Sign in to continue.
+    NotFound:
+      description: The resource is missing, or it belongs to someone else.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: not_found
+            message: That could not be found.
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable code.
+        message:
+          type: string
+          description: Sentence a person can read.
+    Account:
+      type: object
+      required: [id, name, email]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        phone:
+          type: string
+          nullable: true
+    SessionResponse:
+      type: object
+      required: [token, account]
+      properties:
+        token:
+          type: string
+        account:
+          $ref: "#/components/schemas/Account"
+    Password:
+      type: string
+      description: 8 to 72 UTF-8 bytes.
+    CreateAccountRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        password:
+          $ref: "#/components/schemas/Password"
+        phone:
+          type: string
+      example:
+        name: Ada Owner
+        email: ada@example.com
+        password: correct horse
+        phone: "+9771000000"
+    HourRange:
+      type: object
+      required: [weekday, opens, closes]
+      properties:
+        weekday:
+          type: string
+          enum: [monday, tuesday, wednesday, thursday, friday, saturday, sunday]
+        opens:
+          type: string
+          example: "09:00"
+        closes:
+          type: string
+          example: "17:00"
+    LocationInput:
+      type: object
+      required: [name, address, city, time_zone, phone, hours]
+      properties:
+        name:
+          type: string
+        address:
+          type: string
+        city:
+          type: string
+        time_zone:
+          type: string
+          example: Asia/Kathmandu
+        phone:
+          type: string
+        hours:
+          type: array
+          items:
+            $ref: "#/components/schemas/HourRange"
+      example:
+        name: Main
+        address: 1 High Street
+        city: Kathmandu
+        time_zone: Asia/Kathmandu
+        phone: "+9771000000"
+        hours:
+          - weekday: monday
+            opens: "09:00"
+            closes: "17:00"
+    Location:
+      allOf:
+        - $ref: "#/components/schemas/LocationInput"
+        - type: object
+          required: [id, business_id, state]
+          properties:
+            id:
+              type: string
+              format: uuid
+            business_id:
+              type: string
+              format: uuid
+            state:
+              type: string
+              enum: [active, paused, retired]
+    CreateBusinessRequest:
+      type: object
+      required: [name, contact_email, currency, location]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        contact_email:
+          type: string
+          format: email
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: USD
+        location:
+          $ref: "#/components/schemas/LocationInput"
+      example:
+        name: North Salon
+        contact_email: hello@north.example
+        currency: USD
+        location:
+          name: Main
+          address: 1 High Street
+          city: Kathmandu
+          time_zone: Asia/Kathmandu
+          phone: "+9771000000"
+          hours:
+            - weekday: monday
+              opens: "09:00"
+              closes: "17:00"
+    Business:
+      type: object
+      required: [id, name, contact_email, currency, accepting, cancellation_notice_minutes, minimum_notice_minutes]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+        contact_email:
+          type: string
+          format: email
+        currency:
+          type: string
+        accepting:
+          type: boolean
+          description: False withholds every location from new bookings and does not change location state.
+        cancellation_notice_minutes:
+          type: integer
+        minimum_notice_minutes:
+          type: integer
+    BusinessPayload:
+      type: object
+      required: [business, locations]
+      properties:
+        business:
+          $ref: "#/components/schemas/Business"
+        locations:
+          type: array
+          items:
+            $ref: "#/components/schemas/Location"
+    ServiceInput:
+      type: object
+      required: [name, duration_minutes, price_minor]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        duration_minutes:
+          type: integer
+          minimum: 5
+          maximum: 480
+        price_minor:
+          type: integer
+          minimum: 0
+      example:
+        name: Haircut
+        duration_minutes: 45
+        price_minor: 2500
+    Service:
+      allOf:
+        - $ref: "#/components/schemas/ServiceInput"
+        - type: object
+          required: [id, business_id, currency, state]
+          properties:
+            id:
+              type: string
+              format: uuid
+            business_id:
+              type: string
+              format: uuid
+            currency:
+              type: string
+            state:
+              type: string
+              enum: [active, withdrawn]
+    AssignmentInput:
+      type: object
+      required: [location_id, hours]
+      properties:
+        location_id:
+          type: string
+          format: uuid
+        hours:
+          type: array
+          items:
+            $ref: "#/components/schemas/HourRange"
+    ProfessionalInput:
+      type: object
+      required: [name, service_ids, assignments]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+          nullable: true
+        service_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        assignments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AssignmentInput"
+      example:
+        name: Sam
+        email: sam@north.example
+        service_ids:
+          - 00000000-0000-4000-8000-000000000002
+        assignments:
+          - location_id: 00000000-0000-4000-8000-000000000001
+            hours:
+              - weekday: monday
+                opens: "09:00"
+                closes: "17:00"
+    Professional:
+      type: object
+      required: [id, business_id, name, state, service_ids, assignments]
+      properties:
+        id:
+          type: string
+          format: uuid
+        business_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+          nullable: true
+        state:
+          type: string
+          enum: [active, inactive]
+        service_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        assignments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AssignmentInput"
+    SearchHit:
+      type: object
+      required: [location_id, business_id, business_name, location_name, city, address]
+      properties:
+        location_id:
+          type: string
+          format: uuid
+        business_id:
+          type: string
+          format: uuid
+        business_name:
+          type: string
+        location_name:
+          type: string
+        city:
+          type: string
+        address:
+          type: string
+    PublicProfessional:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+    PublicProfile:
+      type: object
+      required: [business_name, description, location, services, professionals]
+      properties:
+        business_name:
+          type: string
+        description:
+          type: string
+        location:
+          $ref: "#/components/schemas/Location"
+        services:
+          type: array
+          items:
+            $ref: "#/components/schemas/Service"
+        professionals:
+          type: array
+          items:
+            $ref: "#/components/schemas/PublicProfessional"
+    AvailabilitySlot:
+      type: object
+      required: [start, end, professional_id, professional_name]
+      properties:
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+        professional_id:
+          type: string
+          format: uuid
+        professional_name:
+          type: string
+    Availability:
+      type: object
+      required: [location_id, service_id, service_ids, date, time_zone, slots]
+      properties:
+        location_id:
+          type: string
+          format: uuid
+        service_id:
+          type: string
+          format: uuid
+          description: The first selected service.
+        service_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: Selected services in order.
+        date:
+          type: string
+          format: date
+        time_zone:
+          type: string
+        slots:
+          type: array
+          items:
+            $ref: "#/components/schemas/AvailabilitySlot"
+    Wait:
+      type: object
+      required: [id, location_id, location_name, service_ids, services, any_professional, start, end, reserved]
+      properties:
+        id:
+          type: string
+          format: uuid
+        location_id:
+          type: string
+          format: uuid
+        location_name:
+          type: string
+        service_ids:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: string
+            format: uuid
+        services:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/WaitService"
+        professional_id:
+          type: string
+          format: uuid
+          description: Omitted when any_professional is true.
+        professional_name:
+          type: string
+          description: Omitted when any_professional is true.
+        any_professional:
+          type: boolean
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+          description: Start plus the current duration of the selected services, in the location time zone.
+        reserved:
+          type: boolean
+          enum: [false]
+    WaitService:
+      type: object
+      required: [position, service_id, service_name, duration_minutes, price_minor]
+      properties:
+        position:
+          type: integer
+        service_id:
+          type: string
+          format: uuid
+        service_name:
+          type: string
+          description: Current menu name.
+        duration_minutes:
+          type: integer
+          description: Current menu duration.
+        price_minor:
+          type: integer
+          description: Current menu price.
+    WaitPayload:
+      type: object
+      required: [wait]
+      properties:
+        wait:
+          $ref: "#/components/schemas/Wait"
+    Appointment:
+      type: object
+      required: [id, business_id, location_id, location_name, service_name, lines, duration_minutes, price_minor, currency, professional_id, professional_name, start, end, time_zone, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        business_id:
+          type: string
+          format: uuid
+        location_id:
+          type: string
+          format: uuid
+        location_name:
+          type: string
+        client_id:
+          type: string
+          format: uuid
+        client_name:
+          type: string
+          nullable: true
+        client_email:
+          type: string
+          nullable: true
+        client_phone:
+          type: string
+          nullable: true
+        client_closed:
+          type: boolean
+        service_name:
+          type: string
+          description: Name copied onto the first line.
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/AppointmentLine"
+        duration_minutes:
+          type: integer
+          description: Sum of the copied line durations.
+        price_minor:
+          type: integer
+          description: Sum of the copied line prices.
+        currency:
+          type: string
+        professional_id:
+          type: string
+          format: uuid
+        professional_name:
+          type: string
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+        time_zone:
+          type: string
+        status:
+          type: string
+          enum: [confirmed, cancelled, completed, no-show]
+    AppointmentLine:
+      type: object
+      required: [position, service_id, service_name, duration_minutes, price_minor, start, end]
+      properties:
+        position:
+          type: integer
+        service_id:
+          type: string
+          format: uuid
+        service_name:
+          type: string
+          description: Name copied at confirmation.
+        duration_minutes:
+          type: integer
+          description: Duration copied at confirmation.
+        price_minor:
+          type: integer
+          description: Price copied at confirmation.
+        start:
+          type: string
+          format: date-time
+          description: Derived from the visit start and earlier line durations.
+        end:
+          type: string
+          format: date-time
+          description: Derived line end. The last line ends when the visit ends.
+    AppointmentPayload:
+      type: object
+      required: [appointment]
+      properties:
+        appointment:
+          $ref: "#/components/schemas/Appointment"
+    ClientRecord:
+      type: object
+      required: [account_id, closed]
+      properties:
+        account_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+        phone:
+          type: string
+          nullable: true
+        closed:
+          type: boolean
+    TimeBlockInput:
+      type: object
+      required: [kind, start, end]
+      properties:
+        kind:
+          type: string
+          enum: [professional, location]
+        professional_id:
+          type: string
+          format: uuid
+        location_id:
+          type: string
+          format: uuid
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+      example:
+        kind: location
+        location_id: 00000000-0000-4000-8000-000000000001
+        start: "2026-11-23T12:00:00+05:45"
+        end: "2026-11-23T13:00:00+05:45"
+    TimeBlock:
+      allOf:
+        - $ref: "#/components/schemas/TimeBlockInput"
+        - type: object
+          required: [id, business_id]
+          properties:
+            id:
+              type: string
+              format: uuid
+            business_id:
+              type: string
+              format: uuid

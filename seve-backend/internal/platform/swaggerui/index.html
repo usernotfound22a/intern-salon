@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Seve API</title>
+  <link rel="stylesheet" href="swagger-ui.css">
+  <style>
+    body { margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="swagger-ui-bundle.js"></script>
+  <script>
+    window.onload = function () {
+      var localServer = "http://localhost:8080";
+      window.ui = SwaggerUIBundle({
+        url: "/openapi.yaml",
+        dom_id: "#swagger-ui",
+        deepLinking: true,
+        filter: true,
+        persistAuthorization: true,
+        displayRequestDuration: true,
+        tryItOutEnabled: true,
+        docExpansion: "list",
+        validatorUrl: null,
+        requestInterceptor: function (req) {
+          if (req.url.indexOf(localServer) === 0) {
+            req.url = window.location.origin + req.url.slice(localServer.length);
+          }
+          return req;
+        }
+      });
+    };
+  </script>
+</body>
+</html>
